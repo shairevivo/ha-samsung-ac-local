@@ -22,12 +22,14 @@ import cbor2
 from OpenSSL import SSL, crypto
 
 from .const import (
+    COAP_DISCOVERY_PORT,
     COAP_FORMAT_CBOR,
     COAP_GET,
     COAP_OPTION_EXT_THRESHOLD,
     COAP_OPTION_EXT_TWO_BYTE,
     COAP_PAYLOAD_MARKER,
     COAP_POST,
+    DTLS_CIPHERS,
     DTLS_PORT,
     FAN_INDEX_TO_MODE,
     FAN_MODE_TO_INDEX,
@@ -499,10 +501,16 @@ class SamsungACClient:
             crypto.load_privatekey(crypto.FILETYPE_PEM, self._key_pem.encode())
         )
         ctx.set_verify(SSL.VERIFY_NONE, _noop_verify)
+        ctx.set_cipher_list(DTLS_CIPHERS.encode())
+
+        # Resolve the real secure port from the resource directory. Falls back
+        # to the configured/conventional port if discovery yields nothing.
+        secure_port = self._discover_secure_port() or self._port
+        self._port = secure_port
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(self._recv_timeout)
-        sock.connect((self._host, self._port))
+        sock.connect((self._host, secure_port))
 
         conn = SSL.Connection(ctx, sock)
         conn.set_connect_state()
@@ -520,6 +528,46 @@ class SamsungACClient:
         LOGGER.debug(
             "DTLS connected to %s:%d in %.1fs", self._host, self._port, elapsed
         )
+
+    def _discover_secure_port(self) -> int | None:
+        """
+        Find the device's secure DTLS port via plaintext CoAP discovery.
+
+        Queries ``/oic/res`` on the discovery port and reads the secure port
+        advertised in the resource links. Samsung OCF devices such as the
+        MIM-H04EN bind their DTLS socket to a kernel-assigned port rather than
+        the conventional 49154, so this must be resolved at connect time.
+
+        Returns the discovered port, or None if discovery failed.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(self._recv_timeout)
+        try:
+            sock.connect((self._host, COAP_DISCOVERY_PORT))
+            sock.send(self._build_message(COAP_GET, "oic/res"))
+            deadline = time.monotonic() + self._timeout
+            while time.monotonic() < deadline:
+                try:
+                    data = sock.recv(4096)
+                except TimeoutError:
+                    break
+
+                _code, payload = self._parse_response(data)
+                port = _extract_tls_port(payload)
+                if port:
+                    LOGGER.debug(
+                        "Discovered secure DTLS port %d on %s", port, self._host
+                    )
+                    return port
+        except OSError as err:
+            LOGGER.debug(
+                "Secure port discovery to %s failed: %s", self._host, err
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+        return None
 
     def _perform_handshake(self, conn: SSL.Connection, sock: socket.socket) -> bool:
         """
@@ -959,6 +1007,39 @@ class SamsungACClient:
 
 
 # --- Module-level helpers ---
+def _extract_tls_port(payload: dict | None) -> int | None:
+    """
+    Pull the secure DTLS port from an ``/oic/res`` CBOR payload.
+
+    Each resource link advertises its endpoint info. Links reachable over the
+    iotivity TLS transport (``x.org.iotivity.tls``) carry the secure port; a
+    secured link (``sec: true``) is used as a fallback.
+    """
+    if not isinstance(payload, dict):
+        return None
+
+    links = payload.get("links")
+    if not isinstance(links, list):
+        return None
+
+    fallback: int | None = None
+    for link in links:
+        if not isinstance(link, dict):
+            continue
+
+        port = link.get("port")
+        if not isinstance(port, int):
+            continue
+
+        if "x.org.iotivity.tls" in link:
+            return port
+
+        if link.get("sec") is True and fallback is None:
+            fallback = port
+
+    return fallback
+
+
 def _noop_verify(
     _conn: SSL.Connection,
     _cert: crypto.X509,

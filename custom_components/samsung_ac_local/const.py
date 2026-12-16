@@ -13,7 +13,25 @@ LOGGER: Logger = getLogger(__package__)
 DOMAIN = "samsung_ac_local"
 
 # Network
+# Conventional secure DTLS port. Used only as a fallback: many Samsung OCF
+# devices (e.g. the MIM-H04EN Wi-Fi kit) bind their secure socket to a
+# kernel-assigned port that differs from this and can change across reboots.
+# The real port is discovered from the /oic/res resource directory.
 DTLS_PORT = 49154
+
+# Plaintext CoAP port used for resource discovery (/oic/res).
+COAP_DISCOVERY_PORT = 5683
+
+# Cipher suites the Samsung AC firmware actually negotiates for DTLS 1.2.
+# The default pyOpenSSL offer is rejected with a handshake_failure alert;
+# the device expects ECDHE-ECDSA with AES-128-CCM. SECLEVEL=0 is required
+# because modern OpenSSL classifies these suites as too weak by default.
+DTLS_CIPHERS = (
+    "ECDHE-ECDSA-AES128-CCM:"
+    "ECDHE-ECDSA-AES128-CCM8:"
+    "ECDHE-ECDSA-AES128-GCM-SHA256:"
+    "@SECLEVEL=0"
+)
 
 # Samsung global cloud server UUID (has full ACL access on any paired device)
 SAMSUNG_CLOUD_UUID = "ab0b0ac4-aae9-4958-a04d-8ec36fe1b2f9"
