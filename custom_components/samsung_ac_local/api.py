@@ -22,6 +22,7 @@ import cbor2
 from OpenSSL import SSL, crypto
 
 from .const import (
+    COAP_DISCOVERY_MCAST,
     COAP_DISCOVERY_PORT,
     COAP_FORMAT_CBOR,
     COAP_GET,
@@ -181,6 +182,9 @@ class SamsungACClient:
         self._sock: socket.socket | None = None
         self._mid: int = 0
         self._lock = threading.Lock()
+        # Last secure DTLS port confirmed by a successful connection. Reused
+        # when discovery (which is flaky on some firmwares) comes up empty.
+        self._secure_port: int | None = None
 
     @property
     def host(self) -> str:
@@ -502,11 +506,17 @@ class SamsungACClient:
         )
         ctx.set_verify(SSL.VERIFY_NONE, _noop_verify)
         ctx.set_cipher_list(DTLS_CIPHERS.encode())
+        # The AC's DTLS stack is TLS/DTLS 1.2 only and rejects a ClientHello
+        # that advertises TLS 1.3 (immediate handshake_failure alert). OpenSSL
+        # offers the TLS 1.3 suites by default, so disable them explicitly.
+        if hasattr(SSL, "OP_NO_TLSv1_3"):
+            ctx.set_options(SSL.OP_NO_TLSv1_3)
 
-        # Resolve the real secure port from the resource directory. Falls back
-        # to the configured/conventional port if discovery yields nothing.
-        secure_port = self._discover_secure_port() or self._port
-        self._port = secure_port
+        # Resolve the real secure port from the resource directory. Prefer a
+        # fresh discovery, then the last port that worked, then the
+        # conventional fallback - so a flaky discovery responder or a reboot
+        # that reassigned the port does not strand the connection.
+        secure_port = self._discover_secure_port() or self._secure_port or self._port
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(self._recv_timeout)
@@ -519,54 +529,97 @@ class SamsungACClient:
         handshake_done = self._perform_handshake(conn, sock)
         if not handshake_done:
             sock.close()
-            msg = f"DTLS handshake to {self._host}:{self._port} timed out"
+            msg = (
+                f"DTLS handshake to {self._host}:{secure_port} timed out"
+            )
             raise SamsungACConnectionError(msg)
 
         self._conn = conn
         self._sock = sock
+        self._secure_port = secure_port
         elapsed = time.monotonic() - t_start
         LOGGER.debug(
-            "DTLS connected to %s:%d in %.1fs", self._host, self._port, elapsed
+            "DTLS connected to %s:%d in %.1fs", self._host, secure_port, elapsed
         )
+
+    def _build_discovery_message(self) -> bytes:
+        """
+        Build a non-confirmable CoAP GET for ``/oic/res?rt=oic.r.doxm``.
+
+        Multicast discovery requires a non-confirmable (NON) message with no
+        token, unlike the confirmable requests used on the secure channel.
+
+        The ``rt=oic.r.doxm`` filter is important: an unfiltered /oic/res
+        response exceeds the device's ~1 KiB output buffer and arrives
+        truncated (undecodable CBOR). The doxm link alone is small, always
+        secured, and advertises the secure DTLS port.
+        """
+        self._mid = (self._mid + 1) & 0xFFFF
+        # Ver=1, Type=NON, TKL=0 | GET | message id
+        header = bytes([0x50, COAP_GET]) + struct.pack("!H", self._mid)
+        # Uri-Path "oic" (option 11, delta 11, len 3), then "res" (delta 0)
+        options = bytes([0xB3]) + b"oic" + bytes([0x03]) + b"res"
+        # Uri-Query "rt=oic.r.doxm" (option 15, delta 4 from Uri-Path)
+        query = b"rt=oic.r.doxm"
+        if len(query) < COAP_OPTION_EXT_THRESHOLD:
+            options += bytes([(4 << 4) | len(query)]) + query
+        else:
+            options += bytes([(4 << 4) | 13, len(query) - 13]) + query
+        return header + options
 
     def _discover_secure_port(self) -> int | None:
         """
-        Find the device's secure DTLS port via plaintext CoAP discovery.
+        Find the device's secure DTLS port via OCF multicast discovery.
 
-        Queries ``/oic/res`` on the discovery port and reads the secure port
-        advertised in the resource links. Samsung OCF devices such as the
-        MIM-H04EN bind their DTLS socket to a kernel-assigned port rather than
-        the conventional 49154, so this must be resolved at connect time.
+        Samsung OCF devices such as the MIM-H04EN bind their DTLS socket to a
+        kernel-assigned port (not the conventional 49154) that can change
+        across reboots, so it must be resolved at connect time.
+
+        Discovery is multicast: a NON GET for ``/oic/res`` is sent to the OCF
+        group, and the device replies from an ephemeral source port - so the
+        socket must stay unconnected and accept any datagram from the host.
+        The responder is intermittent on some firmwares, hence the retries.
 
         Returns the discovered port, or None if discovery failed.
         """
+        rounds = 4
+        per_round = max(self._recv_timeout, 1.5)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(self._recv_timeout)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        sock.settimeout(per_round)
         try:
-            sock.connect((self._host, COAP_DISCOVERY_PORT))
-            sock.send(self._build_message(COAP_GET, "oic/res"))
-            deadline = time.monotonic() + self._timeout
-            while time.monotonic() < deadline:
-                try:
-                    data = sock.recv(4096)
-                except TimeoutError:
-                    break
+            for _ in range(rounds):
+                msg = self._build_discovery_message()
+                with contextlib.suppress(OSError):
+                    sock.sendto(msg, (COAP_DISCOVERY_MCAST, COAP_DISCOVERY_PORT))
+                    sock.sendto(msg, (self._host, COAP_DISCOVERY_PORT))
 
-                _code, payload = self._parse_response(data)
-                port = _extract_tls_port(payload)
-                if port:
-                    LOGGER.debug(
-                        "Discovered secure DTLS port %d on %s", port, self._host
-                    )
-                    return port
-        except OSError as err:
-            LOGGER.debug(
-                "Secure port discovery to %s failed: %s", self._host, err
-            )
+                deadline = time.monotonic() + per_round
+                while time.monotonic() < deadline:
+                    try:
+                        data, addr = sock.recvfrom(4096)
+                    except TimeoutError:
+                        break
+                    except OSError:
+                        break
+
+                    if addr[0] != self._host:
+                        continue
+
+                    _code, payload = self._parse_response(data)
+                    port = _extract_tls_port(payload)
+                    if port:
+                        LOGGER.debug(
+                            "Discovered secure DTLS port %d on %s",
+                            port,
+                            self._host,
+                        )
+                        return port
         finally:
             with contextlib.suppress(OSError):
                 sock.close()
 
+        LOGGER.debug("Secure port discovery found nothing on %s", self._host)
         return None
 
     def _perform_handshake(self, conn: SSL.Connection, sock: socket.socket) -> bool:
@@ -586,7 +639,11 @@ class SamsungACClient:
             except TimeoutError:
                 continue
             except SSL.Error as err:
-                msg = f"DTLS handshake to {self._host}:{self._port} failed: {err}"
+                try:
+                    port = sock.getpeername()[1]
+                except OSError:
+                    port = self._port
+                msg = f"DTLS handshake to {self._host}:{port} failed: {err}"
                 raise SamsungACConnectionError(msg) from err
             else:
                 return True
@@ -1007,35 +1064,52 @@ class SamsungACClient:
 
 
 # --- Module-level helpers ---
-def _extract_tls_port(payload: dict | None) -> int | None:
+def _extract_tls_port(payload: object) -> int | None:
     """
     Pull the secure DTLS port from an ``/oic/res`` CBOR payload.
 
-    Each resource link advertises its endpoint info. Links reachable over the
-    iotivity TLS transport (``x.org.iotivity.tls``) carry the secure port; a
-    secured link (``sec: true``) is used as a fallback.
+    OCF ``/oic/res`` returns an array of device objects, each carrying a
+    ``links`` list; some responses wrap that in a single dict. Each link's
+    endpoint info lives inside its ``p`` (policy) map (or, on some firmwares,
+    at the link's top level). Links reachable over the iotivity TLS transport
+    (``x.org.iotivity.tls``) carry the secure port; a secured link
+    (``sec: true``) is used as a fallback.
     """
-    if not isinstance(payload, dict):
-        return None
-
-    links = payload.get("links")
-    if not isinstance(links, list):
+    if isinstance(payload, dict):
+        devices: list = [payload]
+    elif isinstance(payload, list):
+        devices = payload
+    else:
         return None
 
     fallback: int | None = None
-    for link in links:
-        if not isinstance(link, dict):
+    for device in devices:
+        if not isinstance(device, dict):
             continue
 
-        port = link.get("port")
-        if not isinstance(port, int):
+        links = device.get("links")
+        if not isinstance(links, list):
             continue
 
-        if "x.org.iotivity.tls" in link:
-            return port
+        for link in links:
+            if not isinstance(link, dict):
+                continue
 
-        if link.get("sec") is True and fallback is None:
-            fallback = port
+            # Endpoint fields may live in the policy sub-map or on the link.
+            info = dict(link)
+            policy = link.get("p")
+            if isinstance(policy, dict):
+                info.update(policy)
+
+            port = info.get("port")
+            if not isinstance(port, int):
+                continue
+
+            if "x.org.iotivity.tls" in info:
+                return port
+
+            if info.get("sec") is True and fallback is None:
+                fallback = port
 
     return fallback
 

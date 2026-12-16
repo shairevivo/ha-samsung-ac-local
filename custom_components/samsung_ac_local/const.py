@@ -19,8 +19,12 @@ DOMAIN = "samsung_ac_local"
 # The real port is discovered from the /oic/res resource directory.
 DTLS_PORT = 49154
 
-# Plaintext CoAP port used for resource discovery (/oic/res).
+# Plaintext CoAP used for resource discovery (/oic/res). OCF discovery is
+# multicast: the device only answers a GET sent to this group/port, and it
+# replies from an ephemeral source port (so the listening socket must be
+# unconnected). The real secure DTLS port is read from that reply.
 COAP_DISCOVERY_PORT = 5683
+COAP_DISCOVERY_MCAST = "224.0.1.187"
 
 # Cipher suites the Samsung AC firmware actually negotiates for DTLS 1.2.
 # The default pyOpenSSL offer is rejected with a handshake_failure alert;
